@@ -3,10 +3,11 @@
 This pipeline analyzes 10x 3′ single-cell data from samples that mix **human and pig cells** (e.g. the ChimeraTLS 20% human / 80% pig somite cultures). It:
 
 1. aligns every read to a **combined human + pig reference**, so each read is assigned to the species it fits best;
-2. **calls each cell barcode human, pig, mixed (human+pig doublet) or nuclear doublet**;
+2. **calls each cell barcode human, pig, doublet (human+pig), mixed (impure low-RNA cell) or nuclear doublet**;
 3. measures **ambient (background) RNA** using the other species as a tracer, giving the SoupX contamination fraction ρ;
 4. compares the species calls with STARsolo's own cell calls;
-5. tests whether other-species reads in a cell are **more than ambient RNA and mismapping can explain**, which is the collaborator's question about human RNA being "taken up" by pig cells and vice versa.
+5. tests whether other-species reads in a cell are **more than ambient RNA and mismapping can explain**, which is the collaborator's question about human RNA being "taken up" by pig cells and vice versa;
+6. tests whether particular **human/pig cell-type pairs share droplets more often than chance**, a doublet-based readout of which cells were physically attached.
 
 | Step | Script | What it does |
 |---|---|---|
@@ -14,45 +15,54 @@ This pipeline analyzes 10x 3′ single-cell data from samples that mix **human a
 | 1 | `01_build_combined_reference.sh` (+ `prefix_gtf.py`) | Builds the combined human+pig FASTA, GTF and STAR index |
 | 2 | `run_aligner.sh` + `config.json` | Runs STARsolo against the combined index: all lanes of the library in one run (`COMBINE_LANES: true`), or one run per lane |
 | 2b | `02_merge_lanes.py` | Combines existing per-lane STARsolo outputs of one library without re-aligning |
-| 3 | `03_classify_species.py` | Species call per barcode, ρ, nuclear-doublet call |
+| 3 | `03_classify_species.py` | Species call per barcode (incl. doublet vs low-UMI mixed), ρ, nuclear-doublet call |
 | 4 | `04_compare_filtered_barcodes.py` | Compares the species calls with STARsolo's filtered (cell-called) barcodes |
 | 5 | `05_cross_species_excess.py` | Tests for other-species RNA beyond ambient RNA and mismapping |
-| 6 | `run_aligner.sh` (single genome) → `run_seuratv5.sh` | Per species: whole-library alignment to one genome, SoupX with ρ from step 3, subset to that species' barcodes, then the standard Seurat pipeline |
+| 6 | `run_aligner.sh` (single genome)| Per species: whole-library alignment to one genome | 
+| 7 | `run_seuratv5.sh` | SoupX with ρ from step 3, subset to that species' barcodes, then the standard Seurat pipeline |
+| 8 | `06_doublet_interactions.py` | Cell-type pairing in human+pig doublets vs random co-encapsulation |
 
 ---
 
-## Step 0–1: Build the combined reference
-
-**Location:** `/w5home/bmoore/genomes/human-pig_chimera/`
-
-| File | Contents |
-|---|---|
-| `human/GRCh38.fa` | GRCh38 primary assembly **plus the reporter contig `GRCh38_MEOX1_reporter`** (NLuc-P2A-tdTomato + SV40 polyA, then an FRT-flanked NeoR cassette) |
-| `human/GRCh38.108.gtf` | Ensembl 108 human annotation (filtered) + reporter genes `GRCh38_NLuc_P2A_tdTomato`, `GRCh38_NeoR` |
-| `pig/Sscrofa11.fa` | **Sscrofa11.1 top-level** assembly: 613 sequences (chromosomes 1–18, X, Y, MT + scaffolds) |
-| `pig/Sscrofa11_v1.109_3pext.gtf` | Ensembl 109 pig annotation with 3′ ends extended by `extend_3prime_gtf.py` |
-| `combined.fa`, `combined.gtf` | Human + pig, concatenated |
-| `star_solo/` | Combined STAR index: 71,329 genes (39,548 human + 31,781 pig) |
-
-### Pig 3′ extension (step 0, optional)
+## Optional Step 0: 3′ extension
 
 Ensembl pig genes (and other non-model species) often stop at the stop codon with no 3′ UTR (about 18% of protein-coding genes, including FOXC2 and SOX2). 10x 3′ reads pile up past the annotated end and would be thrown away as intergenic. `extend_3prime_gtf.py` extends each gene's 3′ end using read coverage from 3′ scRNA-seq BAMs and/or NCBI RefSeq 3′ ends. It never extends into the next gene on the same strand. 
 
-usage: `extend_3prime_gtf.py --gtf in.gtf --out out.gtf --report report.tsv \
+usage: 
+```bash
+extend_3prime_gtf.py --gtf in.gtf --out out.gtf --report report.tsv \
                             [--refseq-gff refseq.gff] \
                             [--coverage-out cov.tsv.gz | --coverage-in cov.tsv.gz] \
-                            [aligned.sam|bam ...]`
+                            [aligned.sam|bam ...]
+```
 
-### What the build does
+## Step 1: Build the combined reference
 
-Run `bash 01_build_combined_reference.sh` (needs STAR on PATH, e.g. `conda activate star_env`, and about 60–100 GB RAM). Source files, all local:
+To run (needs STAR on PATH and about 60–100 GB RAM)
 
-| Input | File |
+```bash
+conda activate star_env
+source 01_build_combined_reference.sh 
+```
+
+Settings in bash script - set source files -
+
+**Location:** `/w5home/bmoore/genomes/human-pig_chimera/` for listed files
+
+| Input | File | Contents |
+|---|---|---|
+| Human FASTA | `human_genome_38/Homo_sapiens.GRCh38.dna_sm.primary_assembly_tdTomato_NanoLuc.fa` | GRCh38 primary assembly **plus the reporter contig `GRCh38_MEOX1_reporter`** (NLuc-P2A-tdTomato + SV40 polyA, then an FRT-flanked NeoR cassette) |
+| Human GTF | `human_genome_38/Homo_sapiens.GRCh38.108.filtered.gtf` | Ensembl 108 human annotation (filtered) + reporter genes `GRCh38_NLuc_P2A_tdTomato`, `GRCh38_NeoR` |
+| Pig FASTA | `pig_genome/ensemble/Sus_scrofa.Sscrofa11.1.dna.primary_assembly.allchr.fa` | **Sscrofa11.1 top-level** assembly: 613 sequences (chromosomes 1–18, X, Y, MT + scaffolds) |
+| Pig GTF | `pig_genome/ensemble/Sus_scrofa.Sscrofa11.1.109.chr.filtered.3pext.gtf` | Ensembl 109 pig annotation with 3′ ends extended by `extend_3prime_gtf.py` |
+
+| Output | File |
 |---|---|
-| Human FASTA | `human_genome_38/Homo_sapiens.GRCh38.dna_sm.primary_assembly_tdTomato_NanoLuc.fa` |
-| Human GTF | `human_genome_38/Homo_sapiens.GRCh38.108.filtered.gtf` (includes the reporter genes) |
-| Pig FASTA | `pig_genome/ensemble/Sus_scrofa.Sscrofa11.1.dna.primary_assembly.allchr.fa` |
-| Pig GTF | `pig_genome/ensemble/Sus_scrofa.Sscrofa11.1.109.chr.filtered.3pext.gtf` (output of step 0) |
+| Human + pig, concatenated fasta | `combined.fa`|
+| Human + pig, concatenated gtf | `combined.gtf` |
+| Combined STAR index: 71,329 genes (39,548 human + 31,781 pig) | `star_solo/` |
+
+Steps for 01_build_combined_reference.sh:
 
 1. **Prefix every contig and gene with its species** (`GRCh38_`, `Sscrofa11_`) using `awk` for the FASTA and `prefix_gtf.py` for the GTF. Every contig, gene ID and gene name then shows its species, and nothing collides between the two genomes.
 2. **No biotype filtering.** Human and pig annotations use different biotype vocabularies. Filtering to `protein_coding` would remove a different fraction of each species and bias the species ratio.
@@ -63,17 +73,9 @@ Run `bash 01_build_combined_reference.sh` (needs STAR on PATH, e.g. `conda activ
         --sjdbOverhang 149 --genomeSAsparseD 2 --limitGenomeGenerateRAM 90000000000
    ```
    Needs about 40–60 GB RAM and a few hours (`--genomeSAsparseD 2` lowers the memory needed). Run it on a cluster node.
-
-
-
-### Checks after building (both caught real problems)
-
-- **Every pig exon must be indexed.** The FASTA and GTF must use the same chromosome names:
-  ```bash
-  grep -c 'not found in Genome fasta' star_solo/Log.out   # must be 0
-  cut -f1 star_solo/geneInfo.tab | tail -n +2 | sed 's/_.*//' | sort | uniq -c
-  ```
-  An earlier build used the Berkshire contig-level pig FASTA (`Sscrofa11_LUXW…` contigs) with the chromosome-based Sscrofa11.1 GTF. STAR dropped all 552,412 pig exons, so pig reads aligned but were counted under no gene. The current build uses the Sscrofa11.1 top-level FASTA and indexes every gene.
+4. **Checks after building** 
+- **Every pig exon must be indexed.** The FASTA and GTF must use the same chromosome,
+if not there is an error 
 - **No duplicate contig names** (the script checks this).
 
 ---
@@ -157,10 +159,18 @@ For every barcode, UMIs are summed into human and pig totals using the gene pref
 |---|---|
 | `human` | human fraction ≥ `--human-purity` |
 | `pig` | pig fraction ≥ `--pig-purity` |
-| `mixed` | neither: mostly human+pig doublets |
+| `doublet` | neither, and ≥ `--doublet-min-umi` UMIs: human+pig doublet |
+| `mixed` | neither, and fewer UMIs: an impure low-RNA (damaged) cell, not a doublet |
 | `unassigned` | fewer than `--min-umi` UMIs: empty droplets |
 
 **Why separate cutoffs per species:** ambient RNA comes mostly from the majority species (the soup here is about 93% pig). A clean human cell therefore sits at about **0.89 human**, while a clean pig cell sits above 0.98 pig. A symmetric 0.9 cutoff discarded about 80% of human cells into `mixed`. Use **human ≥ 0.8, pig ≥ 0.9**, and check the histogram in `barnyard.png`. The script warns when a cutoff is at or above where clean cells are expected.
+
+### Doublet vs low-UMI mixed (`--doublet-min-umi`)
+Barcodes that fail both purity cutoffs are of two kinds, and in ChimeraTLS their UMI totals are clearly bimodal:
+- **Real human+pig doublets** (~175): about 17,000 UMIs, twice a singleton's, human fraction mostly 0.3–0.5.
+- **Impure low-RNA cells** (~275): about 2,000 UMIs, human fraction mostly 0.5–0.8. These are mostly damaged human cells: the fixed amount of ambient RNA in a droplet (93% pig) is a large share of their few UMIs.
+
+Impure barcodes with at least `--doublet-min-umi` UMIs are called `doublet`; the rest stay `mixed`. The default `auto` is the median UMI total of the purity-called singletons, since a doublet falls below it only when both of its cells are small. `0` turns the split off. Only `doublet` enters `estimated_total_doublet_rate`; before the split, the low-UMI cells inflated it to 20%. The third panel of `barnyard.png` shows the cut against the UMI distributions. The reporter override isn't applied to doublets, because a doublet contains a human cell and is expected to carry reporter reads.
 
 ### Reporter override
 `GRCh38_NLuc_P2A_tdTomato` and `GRCh38_NeoR` exist only in the human cells. A barcode with ≥ `--min-reporter-umi` reporter UMIs is called human regardless of purity. In practice this changes almost nothing (0–1 cells per lane):
@@ -189,9 +199,9 @@ Ambient and mismapped reads are spliced (about 89% exonic). Nuclear material bri
 | File | Contents |
 |---|---|
 | `species_assignment.csv.gz` | One row per barcode: species UMI sums, `frac_human`, `call_purity`, `call`, `reporter_override`, `rho_cell`, `foreign_expected`, `foreign_excess_q`, `foreign_exonic_frac`, `intronic_q`, `nuclear_doublet` |
-| `barcodes_{human,pig,mixed,nuclear_doublet}.txt` | Barcode lists for subsetting |
+| `barcodes_{human,pig,doublet,mixed,nuclear_doublet}.txt` | Barcode lists for subsetting |
 | `summary.json` | Counts, purity cutoffs, ambient fractions, ρ, doublet-rate estimate, nuclear-doublet statistics |
-| `barnyard.png` | Human vs pig UMIs per barcode + histogram of human fraction, with the cutoffs drawn |
+| `barnyard.png` | Human vs pig UMIs per barcode, histogram of human fraction, and UMI totals of singletons / doublets / mixed, with the cutoffs drawn |
 
 ---
 
@@ -209,8 +219,6 @@ This checks how the species calls overlap with STARsolo's EmptyDrops cell calls.
 - `filtered_not_called.tsv`/`.txt`: filtered barcodes the species call left unassigned
 - `called_not_filtered_<call>.txt`: called cells that EmptyDrops dropped
 - `filtered_species_calls.tsv`: every filtered barcode with its species call
-
-In the one comparison run so far (lane 1, old symmetric 0.9 cutoff): all human and mixed calls were in the filtered set. 94% of pig calls were; the pig calls EmptyDrops dropped had low UMI counts (median 751). Only 15 filtered barcodes were left unassigned. **Re-run this on the current `_h0.8_p0.9_nd` output.**
 
 ---
 
@@ -272,28 +280,6 @@ This asks, in each direction (human reads in pig cells, pig reads in human cells
 
 ---
 
-## Results so far (pooled, no clusters yet)
-
-| | Lane 1 | Lane 2 |
-|---|---|---|
-| Human / pig / mixed / nuclear-doublet cells | 1,140 / 18,364 / 456 / 113 | 1,137 / 18,068 / 443 / 117 |
-| Human fraction of cells (input mix was 20% human) | 5.8% | 5.9% |
-| Human share of soup | 7.1% | 7.1% |
-| **ρ_pig / ρ_human** | **0.172 / 0.119** | **0.171 / 0.120** |
-| Human genes enriched in pig cells vs soup / mismap-like / significantly above ceiling | 147 / 99 / **0** | 147 / 104 / **0** |
-| Pig genes enriched in human cells / mismap-like / significantly above ceiling | 143 / 1 / **0** | 117 / 1 / **0** |
-| Pig cells with excess human UMIs / of those, nuclear | 154 / 111 | 145 / 113 |
-| Human exonic fraction in ordinary vs excess pig cells | 0.89 vs 0.54 | 0.90 vs 0.52 |
-| Ambient per droplet, pig ÷ human droplets (same cell size) | 1.45× | 1.44× |
-
-Interpretation:
-- **Most human reads in pig cells are ambient RNA**: their gene composition matches the soup (Spearman 0.83). The most enriched genes (LINC00486, RPL6, EIF5, UBE2G1, SLC26A3, SOX2…) sit at the **mismapping ceiling**, so they're most likely pig reads mapping to human genes, not transfer. No gene is significantly above the ceiling in either direction.
-- **Pig reads in human cells** show only 1–2× enrichment (ribosomal genes, GAPDH, HSP90AB1). That fits the usual difference between soup and cell-bound ambient RNA; no mismapping signature.
-- **About 110 pig cells per lane (0.6%) carry human nuclear RNA**: excess human UMIs that are about half intronic, from long intron-rich genes (KIF26B, PTPRG, FBN2, WWOX, CADM1, MALAT1) and somite genes (FBN2, TCF12, EPHA4, GREB1L). The most likely explanation is a pig cell captured with a fragment of a human nucleus. **Pig–human cell fusion** is the less likely alternative: the excess is only about 70 UMIs per cell, far less than a working nucleus. These cells are the best candidates for follow-up and are kept out of the clean pig set.
-- Pig droplets carry about 1.45× more ambient RNA than human droplets at the same size. That's a hint, not evidence of transfer: the two cell types may differ in fragility or surface-bound debris.
-- About 25 pig cells near the `--min-umi` cutoff have excess human UMIs that are **not** intronic. They're probably low-quality droplets.
-
----
 
 ## Step 6: Per-species analysis (single-genome alignment → SoupX → subset → Seurat)
 
@@ -313,7 +299,7 @@ Gene counts for each species come from aligning the **whole library** to that sp
 ```
 
 - **`species`** must be the species kept (`pig` or `human`), not `human-pig`. Downstream steps use it for mitochondrial genes and cell-cycle genes.
-- **`SPECIES_BARCODES`** is `barcodes_pig.txt` or `barcodes_human.txt` from step 3, as an absolute path. Mixed and nuclear-doublet barcodes are already left out of these files.
+- **`SPECIES_BARCODES`** is `barcodes_pig.txt` or `barcodes_human.txt` from step 3, as an absolute path. Doublet, mixed and nuclear-doublet barcodes are already left out of these files.
 - **`SOUPX_RHO`** is `rho_pig` or `rho_human` from step 3's `summary.json`. Use the ρ for the species kept.
 - With `COMBINE_LANES: true`, both keys are **single values** (the launcher rejects per-lane maps). For per-lane folders (`COMBINE_LANES: false`) they can be per-lane maps such as `{"lane1": …, "lane2": …}`, matched by the suffix after `NAME_`. Don't merge per-lane objects of the same library in the Seurat step, though: see Step 2.
 - Use the barcode files and ρ from the **same** step-3 run, and update both when you re-run step 3.
@@ -328,20 +314,50 @@ What happens per lane (`sc_pipeline/src/process_lane.R`):
 
 Without these keys the pipeline behaves as before (STARsolo filtered cells, `autoEstCont()`).
 
-## Next steps
-
-1. **Combine the lanes** (Step 2) for all three alignments: combined reference, human-only and pig-only. Then re-run 03 with one `--min-umi`, plus 04 and 05, on the combined reference, and update `SPECIES_BARCODES` and `SOUPX_RHO` to single values with `COMBINE_LANES: true`.
-2. **Run step 6 for each species** (pig and human, as separate runs).
-3. **Cluster each species on its own genes**, then re-run step 5 with `--clusters` to test per-cluster and cell-type-specific transfer.
-4. **For any candidate gene or cell**, check reads in the BAM: mismatches (`nM`), whether the read also aligns almost as well to the other genome, and whether the host assembly has the gene.
-5. **Validation outside sequencing:** tdTomato protein in pig cells (flow cytometry or imaging), and RNA FISH for a human-specific transcript.
-
 ---
 
-## Known issues and gotchas
+## Step 8: Doublet cell-type pairing (`06_doublet_interactions.py`)
 
-- **Re-run 03 on any output made before 2026-11-18.** An earlier version of 03 read the matrix size line as a count. That created a fake "pig cell" (the last barcode, with about 60M UMIs), which appeared in `barcodes_pig.txt` and pulled ρ_pig down to about 0.10. 04 refuses to run on such output.
-- **Rebuilding the reference:** `01_build_combined_reference.sh` reproduces the reference on disk (rebuilt 2026-11-12) from the local source files. It refuses to overwrite an existing index unless `FORCE=1`. Before indexing it checks that every GTF sequence name exists in the FASTA, and after indexing it checks STAR's log and the per-species gene counts.
-- **Use one feature matrix throughout** (`GeneFull_Ex50pAS`) for 03, 04 and 05. Numbers shift slightly between `GeneFull` and `GeneFull_Ex50pAS`.
-- **Species fraction:** only about 6% of cells are human, although the culture was mixed at 20% human. That could be differential growth or survival by day 3, or loss of human cells during dissociation. Human cells also carry more ambient RNA than pig cells, which may point to fragility.
-- **Mismapped genes in the human annotation** (LINC00486, RPL6, EIF5, SOX2, SOX2-OT…) will also show low-level "expression" in pig cells in any combined-reference analysis. Don't read these as human expression.
+**Question:** do some human cell types share droplets with some pig cell types more often than random co-encapsulation predicts? A pair that survives dissociation still attached suggests the two cells were adjacent or adhering in the culture. The idea follows CIcADA (Schiebout et al. 2023, *Bioinformatics Advances* vbad120), PIC-seq and Neighbor-seq. The chimera makes it easier: every gene is either `GRCh38_` or `Sscrofa11_`, so a doublet splits exactly into its human and pig halves, with no deconvolution needed.
+
+scDblFinder in the Seurat step can't be used for this: the species subset runs before it, so human+pig doublets never reach it. Here they're identified directly by species composition (step 3's `doublet` call).
+
+```bash
+D=/w5home/bmoore/scRNAseq/LiFangChu/10x_somite_data/chimera_data/ChimeraTLS_20H80P_3pext
+python3 06_doublet_interactions.py \
+    --solo-dir       $D/Solo.out/GeneFull_Ex50pAS/raw \
+    --assignment-dir $D/<03 outdir> \
+    --human-labels human_clusters.csv --pig-labels pig_clusters.csv \
+    --outdir         $D/doublet_interactions
+```
+Label files are a barcode column and a label column, e.g. from R: `write.csv(data.frame(barcode = colnames(obj), label = obj$seurat_clusters), "human_clusters.csv", row.names = FALSE)`. Without a label file, that species' singletons are Leiden-clustered (`--resolution`). Use the scanpy environment (scanpy, anndata, scikit-learn).
+
+**Steps:**
+1. Doublets = step 3's `doublet` barcodes. Singletons = purity-called human and pig cells (reporter overrides and nuclear doublets left out). The thresholds step 3 used are read from its `summary.json`.
+2. Counts for these barcodes are read from the combined matrix and split by gene prefix into a human half and a pig half.
+3. Singletons get cell-type labels from the label files or from Leiden clustering. Labels with fewer than `--min-label-cells` cells are pooled as `other`.
+4. Per species, a reference is built from the labelled singletons (normalize, log, 2,000 HVGs, scale, 30 PCs). Each doublet half is labelled by a k-nearest-neighbour vote (`--k` 15). Halves with a vote below `--min-conf` (0.6) are `uncertain` and left out of the tests.
+5. **Null model by simulation:** random human and pig singletons are paired, their counts summed and thinned to real doublet depth. The pairs that step 3's rules would call `doublet` are kept, and their halves are labelled the same way, without the source cell voting. This accounts for cell-type frequencies, for detection bias (a small cell paired with a large one fails the purity test and is called a singleton), and for annotation errors.
+6. **Tests per human type × pig type:**
+   - **vs random:** observed vs expected-from-simulation (binomial, BH). Picks up both specific pairing and cell types that are in doublets often in general.
+   - **specific:** the simulated table is rescaled (iterative proportional fitting) to the observed row and column totals, removing each type's overall doublet propensity. Significant here means that human type prefers *this* pig type.
+   - Per-type marginals, plus a global Monte Carlo G-test of the whole table against random pairing.
+
+**Outputs:**
+| File | Contents |
+|---|---|
+| `doublets.csv.gz` | Per doublet: UMIs, human fraction, half labels and vote confidence |
+| `simulated_doublets.csv.gz` | Detected simulated doublets: true and assigned half labels |
+| `pair_enrichment.csv` | Per pair: O, E_random, E_cond, log2 enrichment, p and q up/down for both tests |
+| `marginal_enrichment.csv` | Per cell type: observed vs expected in doublets |
+| `summary.json` | Counts, simulated detection fraction, detection-corrected doublet count and rate, kNN accuracy on simulated halves, global test |
+| `pair_enrichment_{random,specific}.png` | Heatmaps: log2 O/E, cell text = observed (\* q < FDR) / expected |
+| `marginal_enrichment.png` | Per-type enrichment in doublets |
+| `qc_observed_vs_simulated.png` | UMI totals and species mix, real vs simulated doublets; they should overlap |
+| `{human,pig}_singletons_and_doublet_halves.h5ad` | Raw counts of singletons plus doublet halves (`obs.kind`, `label`, `partner_label`) for a later contact-gene DE: doublet half vs singletons of the same type |
+
+**Caveats:**
+- An attached pair shows adjacency or adhesion, not necessarily signalling. Dying or sticky cells clump too, so check enriched pairs for stress and low-quality markers.
+- With about 175 doublets, only strong effects are detectable. Broader cell-type labels give more power than fine clusters.
+- Real doublets hold about 17% fewer UMIs than two singletons summed, and simulated ones carry two droplets' ambient RNA. Simulated counts are therefore thinned to the observed median (`--sim-scale auto`). Check `qc_observed_vs_simulated.png`.
+- Labels from Seurat cover only cells that passed its QC; doublet halves aren't QC-filtered.

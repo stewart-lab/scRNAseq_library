@@ -24,7 +24,7 @@ usage
 import argparse, gzip, json, os, sys
 import pandas as pd
 
-CALLS = ("human", "pig", "mixed")
+CALLS = ("human", "pig", "doublet", "mixed")
 
 
 def read_barcodes(path):

@@ -214,14 +214,13 @@ scale_data <- function(seurat_obj, path, sample_name = NULL) {
   if (vars.2.regress == "cell.cycle") {
     cell.cycle.markers.s <- read.csv2(marker.path.s, sep = "\t", header = TRUE, row.names = 1)
     cell.cycle.markers.g2m <- read.csv2(marker.path.g2m, sep = "\t", header = TRUE, row.names = 1)
-    varslist <- c(cell.cycle.markers.s, cell.cycle.markers.g2m)
 
     if (species == "human") {
       s.genes <- cc.genes$s.genes
       g2m.genes <- cc.genes$g2m.genes
     } else if (species == "pig") {
-      s.genes <- varslist[[4]]$pig.gene.name
-      g2m.genes <- varslist[[8]]$pig.gene.name
+      s.genes <- cell.cycle.markers.s$pig.gene.name
+      g2m.genes <- cell.cycle.markers.g2m$pig.gene.name
     } else {
       warning("Unsupported species, defaulting to human cell cycle genes")
       s.genes <- cc.genes$s.genes

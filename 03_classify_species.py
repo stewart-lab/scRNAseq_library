@@ -40,6 +40,19 @@ Method notes
   to the `rho_cell` column (average it per cluster if wanted).
 * Heterotypic doublets are observed directly; homotypic ones are invisible.
   total_rate ~ observed_hetero / (2 * f_human * f_pig).
+* Doublet split (--doublet-min-umi).  Barcodes that fail both purity cuts are
+  of two kinds.  A real human+pig doublet holds two cells' RNA, so its UMI
+  total is about twice a singleton's.  A low-RNA (damaged / dying) cell of the
+  minority species also fails the cut, because the fixed amount of ambient RNA
+  in its droplet (mostly pig) is a large share of its few UMIs.  In ChimeraTLS
+  the impure barcodes were bimodal: ~175 at ~17k UMIs (doublets) and ~275 at
+  ~2k UMIs (impure low-RNA cells).  Impure barcodes with total >= the cut are
+  called "doublet"; the rest stay "mixed" (= impure, low-UMI; not doublets).
+  Default "auto" = median UMI total of the purity-called singletons: a
+  doublet falls below it only when both of its cells are small.  0 disables
+  the split (every impure barcode becomes "doublet").  Only "doublet" enters
+  the doublet-rate estimate.  The reporter override is not applied to
+  doublets: a human+pig doublet is expected to carry reporter reads.
 * Reporter override: GRCh38_NLuc_P2A_tdTomato and GRCh38_NeoR are transgenes
   carried only by the human cells.  Any barcode passing --min-umi with
   >= --min-reporter-umi reporter UMIs is called human regardless of purity.
@@ -212,8 +225,11 @@ def species_sums(solo_dir, hpfx, ppfx, gtf=None, reporter_genes=(),
 
 
 # ---------------------------------------------------------------- calling
-def classify(df, min_umi, human_purity, pig_purity, min_reporter_umi=1):
-    """human: frac_human >= human_purity; pig: frac_pig >= pig_purity."""
+def classify(df, min_umi, human_purity, pig_purity, min_reporter_umi=1,
+             doublet_min_umi="auto"):
+    """human: frac_human >= human_purity; pig: frac_pig >= pig_purity.
+    Impure barcodes: "doublet" if total >= doublet_min_umi, else "mixed".
+    Returns (df, the doublet UMI cut actually used)."""
     df = df.copy()
     df["total"] = df["human"] + df["pig"]
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -228,16 +244,29 @@ def classify(df, min_umi, human_purity, pig_purity, min_reporter_umi=1):
     is_p = keep & (fh <= 1 - pig_purity)
     call[is_h] = "human"
     call[is_p] = "pig"
-    call[keep & ~is_h & ~is_p] = "mixed"
+    impure = keep & ~is_h & ~is_p
+    call[impure] = "mixed"
+    # call_purity keeps the purity-only call (human / pig / mixed / unassigned)
     df["call_purity"] = call.copy()
 
-    # reporter transgenes are human-only: any detected reporter => human
+    # doublet split: impure AND about two cells' worth of RNA
+    tot = df["total"].values
+    if str(doublet_min_umi) == "auto":
+        single = is_h | is_p
+        cut = float(np.median(tot[single])) if single.any() else 0.0
+    else:
+        cut = float(doublet_min_umi)
+    call[impure & (tot >= cut)] = "doublet"
+
+    # reporter transgenes are human-only: any detected reporter => human.
+    # Doublets are left alone (they contain a human cell, so reporter reads
+    # are expected); overrides apply to pig and low-UMI mixed calls only.
     has_rep = df["reporter"].values >= min_reporter_umi
-    override = keep & has_rep & (call != "human")
-    call[keep & has_rep] = "human"
+    override = keep & has_rep & np.isin(call, ["pig", "mixed"])
+    call[override] = "human"
     df["reporter_override"] = override
     df["call"] = call
-    return df
+    return df, cut
 
 
 # ------------------------------------------------------- nuclear doublets
@@ -369,12 +398,17 @@ def estimate_rho(df, soup_max_umi=100):
     }
 
 
-def summarise(df, min_umi, human_purity, pig_purity, min_reporter_umi=1):
+def summarise(df, min_umi, human_purity, pig_purity, min_reporter_umi=1,
+              doublet_cut=None):
     n_h = int((df["call"] == "human").sum())
     n_p = int((df["call"] == "pig").sum())
     n_m = int((df["call"] == "mixed").sum())
+    n_d = int((df["call"] == "doublet").sum())
     n_nd = int((df["call"] == "nuclear_doublet").sum())
-    n_cells = n_h + n_p + n_m + n_nd
+    n_cells = n_h + n_p + n_m + n_d + n_nd
+    # impure barcodes split by UMI: medians show whether the split is clean
+    med = lambda k: (int(df.loc[df["call"] == k, "total"].median())
+                     if (df["call"] == k).any() else None)
 
     # ambient: minority fraction within purity-assigned barcodes (reporter
     # overrides and nuclear doublets excluded)
@@ -391,10 +425,13 @@ def summarise(df, min_umi, human_purity, pig_purity, min_reporter_umi=1):
     ph = df["call_purity"] == "human"
     rep_frac_h = float(rep_pos[ph].mean()) if ph.any() else np.nan
 
-    # total doublet rate from the observed heterotypic rate
+    # total doublet rate from the observed heterotypic rate (doublets only:
+    # low-UMI impure "mixed" barcodes are single damaged cells, not doublets).
+    # Still a slight underestimate: a doublet whose smaller cell carries
+    # < (1 - purity) of the UMIs passes as a singleton.
     f_h = n_h / (n_h + n_p) if (n_h + n_p) else np.nan
     f_p = 1 - f_h
-    obs = n_m / n_cells if n_cells else np.nan
+    obs = n_d / n_cells if n_cells else np.nan
     tot = obs / (2 * f_h * f_p) if (n_cells and f_h and f_p) else np.nan
 
     # MT-based call as an independent check (on the purity call)
@@ -408,7 +445,11 @@ def summarise(df, min_umi, human_purity, pig_purity, min_reporter_umi=1):
     return {
         "min_umi": min_umi,
         "human_purity": human_purity, "pig_purity": pig_purity,
-        "n_human": n_h, "n_pig": n_p, "n_mixed": n_m,
+        "n_human": n_h, "n_pig": n_p,
+        "doublet_min_umi": round(doublet_cut) if doublet_cut is not None else None,
+        "n_doublet": n_d, "n_mixed": n_m,
+        "median_umi_doublet": med("doublet"), "median_umi_mixed": med("mixed"),
+        "median_umi_human": med("human"), "median_umi_pig": med("pig"),
         "n_nuclear_doublet": n_nd, "n_cells": n_cells,
         "n_unassigned_barcodes": int((df["call"] == "unassigned").sum()),
         "species_fraction_human": round(f_h, 4) if f_h == f_h else None,
@@ -427,7 +468,7 @@ def summarise(df, min_umi, human_purity, pig_purity, min_reporter_umi=1):
 
 
 # ---------------------------------------------------------------- figure
-def barnyard_plot(df, human_purity, pig_purity, min_umi, path):
+def barnyard_plot(df, human_purity, pig_purity, min_umi, path, doublet_cut=None):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -437,13 +478,13 @@ def barnyard_plot(df, human_purity, pig_purity, min_umi, path):
         "axes.spines.top": False, "axes.spines.right": False,
         "figure.dpi": 300, "savefig.bbox": "tight",
     })
-    col = {"human": "#2166ac", "pig": "#b2182b", "mixed": "#762a83",
-           "nuclear_doublet": "#e08214", "unassigned": "#cccccc"}
+    col = {"human": "#2166ac", "pig": "#b2182b", "doublet": "#762a83",
+           "mixed": "#1b9e77", "nuclear_doublet": "#e08214", "unassigned": "#cccccc"}
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.0, 3.1),
-                                   gridspec_kw={"width_ratios": [1.25, 1]})
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(10.0, 3.1),
+                                        gridspec_kw={"width_ratios": [1.25, 1, 1]})
 
-    for k in ("unassigned", "human", "pig", "mixed", "nuclear_doublet"):
+    for k in ("unassigned", "human", "pig", "mixed", "doublet", "nuclear_doublet"):
         s = df[df["call"] == k]
         if not len(s):
             continue
@@ -482,6 +523,27 @@ def barnyard_plot(df, human_purity, pig_purity, min_umi, path):
     ax2.set_title("Assignment is bimodal, not graded")
     ax2.margins(x=0.02)
 
+    # panel 3: UMI totals of impure barcodes vs singletons -- doublets should
+    # sit at ~2x a singleton; low-UMI impure barcodes are damaged cells
+    bins = np.linspace(np.log10(max(min_umi, 1)), np.log10(max(cells["total"].max(), 10)), 50)
+    for k, lab in (("singleton", "singletons (human + pig)"),
+                   ("doublet", "impure: doublet"), ("mixed", "impure: low-UMI mixed")):
+        s = cells[cells["call_purity"].isin(["human", "pig"])] if k == "singleton" \
+            else cells[cells["call"] == k]
+        if not len(s):
+            continue
+        w = np.full(len(s), 1.0 / len(s))  # fraction within group: shapes comparable
+        ax3.hist(np.log10(s["total"]), bins=bins, weights=w, histtype="step", lw=1,
+                 color="0.45" if k == "singleton" else col[k], label=f"{lab} (n={len(s)})")
+    if doublet_cut:
+        ax3.axvline(np.log10(doublet_cut), lw=0.6, ls="--", c="0.35")
+        ax3.text(np.log10(doublet_cut), ax3.get_ylim()[1] * 0.98,
+                 f" doublet cut\n {doublet_cut:,.0f} UMIs", fontsize=6, color="0.35", va="top")
+    ax3.set_xlabel("log10 UMIs per barcode")
+    ax3.set_ylabel("fraction of barcodes in group")
+    ax3.set_title("Doublets carry ~2 cells' RNA")
+    ax3.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.22), fontsize=6)
+
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -517,8 +579,17 @@ def main():
                     help="BH q for 'more foreign UMIs than ambient predicts'")
     ap.add_argument("--intronic-fdr", type=float, default=0.05,
                     help="BH q for 'foreign reads more intronic than reference'")
+    ap.add_argument("--doublet-min-umi", default="auto",
+                    help="impure barcodes with >= this many UMIs are called 'doublet', the "
+                         "rest 'mixed' (low-UMI impure).  'auto' = median UMI total of the "
+                         "purity-called singletons; 0 = every impure barcode is a doublet")
     ap.add_argument("--outdir", required=True)
     a = ap.parse_args()
+    if a.doublet_min_umi != "auto":
+        try:
+            a.doublet_min_umi = float(a.doublet_min_umi)
+        except ValueError:
+            sys.exit("--doublet-min-umi must be 'auto' or a number")
     hp = a.purity if a.human_purity is None else a.human_purity
     pp = a.purity if a.pig_purity is None else a.pig_purity
     if not (0.5 <= hp <= 1 and 0.5 <= pp <= 1):
@@ -527,10 +598,10 @@ def main():
     os.makedirs(a.outdir, exist_ok=True)
     df = species_sums(a.solo_dir, a.human_prefix, a.pig_prefix, a.gtf,
                       a.reporter_genes, a.exon_solo_dir)
-    df = classify(df, a.min_umi, hp, pp, a.min_reporter_umi)
+    df, dcut = classify(df, a.min_umi, hp, pp, a.min_reporter_umi, a.doublet_min_umi)
     df, nuc = call_nuclear_doublets(df, a.excess_fdr, a.intronic_fdr)
     df, rho = estimate_rho(df, a.soup_max_umi)
-    s = summarise(df, a.min_umi, hp, pp, a.min_reporter_umi)
+    s = summarise(df, a.min_umi, hp, pp, a.min_reporter_umi, dcut)
     s.update(rho)
     s.update(nuc)
 
@@ -545,12 +616,12 @@ def main():
                 f"Check the barnyard histogram and lower the cut.\n")
 
     df.to_csv(os.path.join(a.outdir, "species_assignment.csv.gz"), index=False)
-    for k in ("human", "pig", "mixed", "nuclear_doublet"):
+    for k in ("human", "pig", "doublet", "mixed", "nuclear_doublet"):
         df.loc[df["call"] == k, "cb"].to_csv(
             os.path.join(a.outdir, f"barcodes_{k}.txt"), index=False, header=False)
     with open(os.path.join(a.outdir, "summary.json"), "w") as fh:
         json.dump(s, fh, indent=2)
-    barnyard_plot(df, hp, pp, a.min_umi, os.path.join(a.outdir, "barnyard.png"))
+    barnyard_plot(df, hp, pp, a.min_umi, os.path.join(a.outdir, "barnyard.png"), dcut)
 
     print(json.dumps(s, indent=2))
 
