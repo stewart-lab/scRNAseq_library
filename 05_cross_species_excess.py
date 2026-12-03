@@ -39,12 +39,32 @@ tests nothing.  Everything here therefore tests PATTERN, not overall level:
    tracer, so a large asymmetry is semi-independent evidence; it can also be
    technical (cell fragility, surface-bound debris differ between species).
 
-Mismapping ceiling.  A host-species read that maps uniquely to a foreign gene
+4. Mismapping ceiling.  A host-species read that maps uniquely to a foreign gene
 (assembly gap, missing/divergent ortholog) appears both in the cells and in
 the soup, which is mostly host RNA.  That inflates its foreign-read share by a
-fixed factor:
-    ceiling = (1 / foreign fraction in cells) / (host soup share / foreign soup share)
-(~6.6x for human genes in pig cells here).  Genes enriched near the ceiling
+fixed factor. Suppose gene X is "human" only because pig reads land on it, for 
+example because the pig ortholog is missing from the pig assembly. Say a 
+fraction m of all pig RNA ends up counted as X. Use x for the human fraction 
+of reads in pig cells, and f_pig and f_human for the pig and human shares of 
+the soup.
+	       Where X's reads come from	Total "human" reads	  X's share
+Pig cells |	m × pig RNA ≈ m × N      |	x × N (small)      |	m / x
+Soup      |	m × f_pig × S            |	f_human × S	       | m × f_pig / f_human
+
+
+N =	Total UMIs (human + pig genes) in the pig cells
+x = Fraction of those N UMIs that land on human genes (foreign fraction in cells)
+S = Total UMIs (human + pig genes) in the soup, meaning all empty droplets pooled.
+f_pig = Fraction of soup UMIs on pig genes.
+f_human = Fraction of soup UMIs on human genes (= 1 − f_pig).
+m =a hypothetical human gene X that receives only mismapped pig reads: the fraction of all pig UMIs that end up counted as X.
+
+Divide the two shares:
+enrichment = (m/x) / (m·f_pig/f_human) = (1/x) / (f_pig/f_human) 
+m cancels, therefore:
+ceiling = (1 / foreign fraction in cells) / (host soup share / foreign soup share)
+
+~6.6x for human genes in pig cells here.  Genes enriched near the ceiling
 are consistent with being 100% mismapped host reads, and are flagged
 `mismap_like` (enrichment >= --mismap-frac x ceiling, and not significantly
 above the ceiling).  Enrichment well ABOVE
@@ -53,7 +73,7 @@ alone.  Genes below
 it are ambiguous: check reads in the BAM (nM tag, does the read also align to
 the host genome?) before calling transfer.
 
-Intronic check (--exon-solo-dir = exon-only Gene/raw of the same STARsolo
+5. Intronic check (--exon-solo-dir = exon-only Gene/raw of the same STARsolo
 run; --solo-dir should then be GeneFull / GeneFull_Ex50pAS).  Ambient and
 mismapped reads are mostly spliced; a fragment of the other species' nucleus
 brings unspliced pre-mRNA.  Adds O_exonic / exonic_frac / soup_exonic_frac per
